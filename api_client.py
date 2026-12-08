@@ -33,7 +33,7 @@ import time
 import asyncio
 import random
 from config import API_HOST, API_MODEL, MODEL_TYPE, MODEL_PATH, API_KEYS, MAX_NEW_TOKENS
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 
 # 只有在使用本地模型时才导入LocalModel
 if MODEL_TYPE == "local":
@@ -53,9 +53,9 @@ class APIClient:
         
         if self.model_type == "online":
             # 初始化 OpenAI 客户端（在线模型）
-            self.client = OpenAI(
+            self.client = AsyncOpenAI(
                 api_key=self.get_next_api_key(),
-                base_url=API_HOST
+                base_url=API_HOST, timeout=90, max_retries=1
             )
             self.model = API_MODEL
             self.local_model = None  # 在线模式不需要本地模型
@@ -89,7 +89,7 @@ class APIClient:
         # 更新索引，实现轮换
         self.current_key_index = (self.current_key_index + 1) % len(self.api_keys)
         
-        print(f"[APIClient] 使用API密钥: {key[:5]}... (索引: {self.current_key_index})")
+        print(f"[APIClient] 已选择 API 凭据")
         return key
 
     def add_message(self, role, content):
@@ -114,20 +114,51 @@ class APIClient:
         errors = []
         
         # 从当前索引开始，尝试所有密钥
-        for _ in range(len(self.api_keys)):
+        for attempt in range(max(3, len(self.api_keys))):
             api_key = self.get_next_api_key()
-            self.client.api_key = api_key
-            
             try:
-                response = self.client.chat.completions.create(
+                stream = await self.client.with_options(api_key=api_key).chat.completions.create(
                     model=model,
                     max_tokens=self.max_tokens,
                     temperature=self.temperature,
-                    messages=messages
+                    messages=messages,
+                    stream=True,
                 )
-                return response.choices[0].message.content
+                pieces = []
+                reasoning_chunks = 0
+                reason = None
+                response_id = None
+                usage = None
+                async with stream:
+                    async for chunk in stream:
+                        if chunk.usage:
+                            usage = chunk.usage
+                        if chunk.choices:
+                            choice = chunk.choices[0]
+                            if choice.delta.content:
+                                pieces.append(choice.delta.content)
+                            if getattr(choice.delta, "reasoning_content", None):
+                                reasoning_chunks += 1
+                            response_id = chunk.id
+                            reason = choice.finish_reason or reason
+                content = "".join(pieces)
+                if not content.strip() or reason != "stop":
+                    finish_reason = reason if reason in ("stop", "length", "content_filter", "tool_calls") else "missing/unknown"
+                    raise ValueError(
+                        f"Incomplete model response: finish={finish_reason}, "
+                        f"text_chunks={len(pieces)}, reasoning_chunks={reasoning_chunks}"
+                    )
+                details = usage.completion_tokens_details if usage else None
+                reasoning_tokens = details.reasoning_tokens if details else None
+                print(f"[APIClient] Completed {model} request {response_id} (reasoning_tokens={reasoning_tokens})")
+                return content
             except Exception as e:
-                error_msg = f"API密钥 {api_key[:5]}... 请求失败: {str(e)}"
+                status = getattr(e, "status_code", None)
+                error_msg = f"API 请求失败: {type(e).__name__} (attempt {attempt+1}, HTTP {status})"
+                if isinstance(e, ValueError) and str(e).startswith("Incomplete model response:"):
+                    error_msg = f"{e} (attempt {attempt+1})"
+                if status in (400, 401, 403, 404):
+                    raise RuntimeError(error_msg) from None
                 print(f"[APIClient Error] {error_msg}")
                 errors.append(error_msg)
                 
@@ -136,8 +167,8 @@ class APIClient:
         
         # 如果所有密钥都失败，返回错误信息
         error_summary = "\n".join(errors)
-        print(f"[APIClient Critical Error] 所有API密钥都失败:\n{error_summary}")
-        return f"API请求失败，所有密钥都无法使用。错误信息:\n{error_summary}"
+        print(f"[APIClient Critical Error] 模型请求重试后仍未完成:\n{error_summary}")
+        raise RuntimeError(error_summary)
             
     async def _send_local_messages(self, messages):
         """发送本地模型请求"""
@@ -241,6 +272,6 @@ class APIClient:
         
         for i, key in enumerate(self.api_keys):
             status = "当前使用中" if i == self.current_key_index else "待用"
-            print(f"密钥 {i}: {key[:5]}... - {status}")
+            print(f"密钥 {i}: {status}")
             
         print("==================\n")

@@ -56,7 +56,6 @@ class ExpertAgent(AgentBase):
         system_prompt = load_prompt("prompt/common/system_message.md")
         task_objective = load_prompt("prompt/expert/task_objective.md", pattern_name=pattern_info['pattern_name'])
         detection_rules = load_prompt("prompt/expert/detection_rules.md")
-        candidate_defects_guidance = load_prompt("prompt/expert/candidate_defects_guidance.md")
         domain_knowledge = load_prompt(f"prompt/domain_knowledge/{pattern_info['domain_knowledge']}")
         pattern_example = load_prompt(f"prompt/expert/{pattern_info['pattern_example']}")
         output_format = load_prompt(
@@ -70,7 +69,6 @@ class ExpertAgent(AgentBase):
         expert_system_prompt = (
             f"{system_prompt}\n"
             f"{task_objective}\n\n"
-            # f"{candidate_defects_guidance}\n\n"
             f"{domain_knowledge}\n\n"
             f"{detection_rules}\n\n"
             f"{output_format}\n\n"
@@ -81,47 +79,6 @@ class ExpertAgent(AgentBase):
             "pattern_info": pattern_info
         }
     
-    def format_control_flow_info(self, control_flow_data):
-        """格式化控制流信息为可读文本"""
-        if not control_flow_data:
-            return ""
-        
-        # 提取函数和调用图信息
-        functions = control_flow_data.get("functions", [])
-        call_graph = control_flow_data.get("call_graph", [])
-        
-        if not functions and not call_graph:
-            return ""
-        
-        lines = []
-        
-        # 格式化函数信息
-        if functions:
-            lines.append("### Function Analysis:")
-            defined_funcs = [f for f in functions if f.get("type") == "defined"]
-            external_funcs = [f for f in functions if f.get("type") == "external"]
-            
-            if defined_funcs:
-                lines.append("**Defined Functions:**")
-                for func in defined_funcs:
-                    lines.append(f"  - {func['name']}")
-            
-            if external_funcs:
-                lines.append("**External Functions:**")
-                for func in external_funcs:
-                    lines.append(f"  - {func['name']}")
-        
-        # 格式化调用图信息
-        if call_graph:
-            lines.append("\n### Call Graph Relationships:")
-            for call in call_graph:
-                caller = call.get("caller", "")
-                callee = call.get("callee", "")
-                if caller and callee:
-                    lines.append(f"  {caller} -> {callee}")
-        
-        return "\n".join(lines)
-
     def build_expert_user_prompt(self, context):
         """构建专家代理的用户提示词"""
         # Build basic prompt components
@@ -188,7 +145,6 @@ class ExpertAgent(AgentBase):
         system_prompt = load_prompt("prompt/common/system_message.md")
         task_objective = load_prompt("prompt/expert/task_objective.md", pattern_name=pattern_info['pattern_name'])
         detection_rules = load_prompt("prompt/expert/detection_rules.md")
-        candidate_defects_guidance = load_prompt("prompt/expert/candidate_defects_guidance.md")
         domain_knowledge = load_prompt(f"prompt/domain_knowledge/{pattern_info['domain_knowledge']}")
         pattern_example = load_prompt(f"prompt/expert/{pattern_info['pattern_example']}")
         output_format = load_prompt(
@@ -208,7 +164,6 @@ class ExpertAgent(AgentBase):
         followup_system_prompt = (
             f"{system_prompt}\n"
             f"{task_objective}\n\n"
-            f"{candidate_defects_guidance}\n\n"
             f"{domain_knowledge}\n\n"
             f"{detection_rules}\n\n"
             f"{output_format}\n\n"
@@ -219,9 +174,12 @@ class ExpertAgent(AgentBase):
     
     def build_followup_user_prompt(self, context, expert_history):
         """构建专家代理后续轮次的用户提示词"""
+        flow = self.format_control_flow_info(context.get("control_flow_data"))
+        flow_section = f"\n### Control Flow Information:\n{flow}\n" if flow else ""
         expert_context_info = (
             f"Global Variables to Focus on:\n[{context['variables_text']}]\n\n"
             f"The global variable read/write operations, line numbers, and function information are as follows:\n{context['operations_text']}\n"
+            f"{flow_section}"
             f"\nThe code to analyze is:\n```c\n{context['code_str']}\n```\n"
         )
         

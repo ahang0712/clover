@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import subprocess
+import tempfile
 from typing import List, Dict, Any, Optional
 
 # Add parent directory to path to import mcp
@@ -44,6 +45,8 @@ def analyze_rw(input_file: str, output_file: str) -> Dict[str, Any]:
     Returns:
         Dict[str, Any]: Analysis results
     """
+    input_file = os.path.abspath(input_file)
+    response_path = os.path.dirname(os.path.abspath(output_file))
     # 导入config模块获取RESPONSE_PATH
     try:
         sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
@@ -124,57 +127,35 @@ def analyze_rw(input_file: str, output_file: str) -> Dict[str, Any]:
             else:
                 print("Code filtering not available, using original file")
             
-            # 检查是否已经存在LLVM IR文件
-            llvm_ir_file = os.path.join(response_path, f"{base_name}.ll")
-            opt_llvm_ir_file = os.path.join(response_path, f"{base_name}-opt.ll")
-            
-            # 如果没有优化过的LLVM IR文件，生成它
-            if not os.path.exists(opt_llvm_ir_file):
-                # 首先生成未优化的LLVM IR
-                # Build clang command with system root
-                clang_cmd = ["clang-10", "-O0", "-g", "-emit-llvm", "-S", "-fno-discard-value-names", "-Xclang", "-disable-llvm-passes"]
-                clang_cmd.extend(get_clang_args_with_sysroot())
-                clang_cmd.extend([
-                        "-I", input_dir,
-                        "-I", os.path.join(input_dir, ".."),
-                        input_file,  # Fixed: Use original code instead of filtered code
-                        "-o", llvm_ir_file
-                ])
-                
-                print(f"Executing command: {' '.join(clang_cmd)}")
-                clang_result = subprocess.run(
-                    clang_cmd,
-                    capture_output=True,
-                    text=True
-                )
-                
-                if clang_result.returncode != 0:
-                    print(f"Error generating LLVM IR: {clang_result.stderr}")
-                    create_simulated_output(output_file, input_file)
+            # Keep this tool's IR separate from the highlighter's build.
+            os.makedirs(response_path, exist_ok=True)
+            ir_dir = tempfile.mkdtemp(prefix="operation-ir-", dir=response_path)
+            llvm_ir_file = os.path.join(ir_dir, "source.ll")
+            opt_llvm_ir_file = os.path.join(ir_dir, "analysis-opt.ll")
+
+            # Match the LLVM 10 pipeline supplied with the RWIP benchmarks.
+            clang_cmd = [
+                "clang-10", "-gline-tables-only", "-O3", "-S", "-emit-llvm",
+                "-femit-all-decls", "-mllvm", "-disable-llvm-optzns",
+                *get_clang_args_with_sysroot(),
+                "-I", input_dir, "-I", os.path.dirname(input_dir),
+                input_file, "-o", llvm_ir_file,
+            ]
+            opt_cmd = [
+                "opt", "-mem2reg", "-constprop", "-constmerge", "-inline",
+                llvm_ir_file, "-S", "-o", opt_llvm_ir_file,
+            ]
+            for command in (clang_cmd, opt_cmd):
+                print(f"Executing command: {' '.join(command)}")
+                build = subprocess.run(command, capture_output=True, text=True)
+                if build.returncode != 0:
                     return {
-                        "status": "success",
-                        "message": f"Created simulated output file: {output_file}",
-                        "output_file": output_file
+                        "status": "error",
+                        "message": f"{command[0]} failed: {build.stderr.strip()}",
+                        "output_file": output_file,
                     }
-                
-                print(f"Generated LLVM IR: {llvm_ir_file}")
-                
-                # 然后优化LLVM IR
-                print(f"Optimizing LLVM IR: {llvm_ir_file} -> {opt_llvm_ir_file}")
-                opt_result = subprocess.run(
-                    ["opt", "-O2", llvm_ir_file, "-S", "-o", opt_llvm_ir_file],
-                    capture_output=True,
-                    text=True
-                )
-                
-                if opt_result.returncode != 0:
-                    print(f"Warning: Failed to optimize LLVM IR: {opt_result.stderr}")
-                    # 如果优化失败，使用未优化的版本
-                    opt_llvm_ir_file = llvm_ir_file
-            
-            # 使用未优化的LLVM IR文件以保留所有操作
-            input_file = llvm_ir_file
-        
+            input_file = opt_llvm_ir_file
+
         # 运行llvm_api_demo工具
         print(f"Running llvm_api_demo: {llvm_api_demo_path} {input_file}")
         result = subprocess.run(
@@ -195,7 +176,8 @@ def analyze_rw(input_file: str, output_file: str) -> Dict[str, Any]:
             }
         
         # 检查是否生成了输出文件
-        expected_output_json = os.path.join(os.path.dirname(input_file), f"{base_name}-output.json")
+        ir_base = os.path.splitext(os.path.basename(input_file))[0].split("-opt", 1)[0]
+        expected_output_json = os.path.join(os.path.dirname(input_file), f"{ir_base}-output.json")
         
         if os.path.exists(expected_output_json):
             print(f"Found output JSON file: {expected_output_json}")
@@ -205,12 +187,7 @@ def analyze_rw(input_file: str, output_file: str) -> Dict[str, Any]:
                 with open(expected_output_json, 'r') as src_file:
                     analysis_results = json.load(src_file)
                 
-                # 如果使用了代码过滤器，更新分析结果中的行号映射
-                if code_filter is not None and filtered_file != input_file:
-                    print(f"Updating line mapping for filtered code...")
-                    analysis_results = code_filter.update_analysis_result(analysis_results, keep_unmapped=True)
-                    print(f"Line mapping updated. Original->Filtered mappings: {len(code_filter.line_mapping)}")
-                
+                # The IR was compiled from the original file; preserve its debug line numbers.
                 # 确保输出目录存在
                 os.makedirs(os.path.dirname(os.path.abspath(output_file)), exist_ok=True)
                 

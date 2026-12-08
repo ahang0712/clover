@@ -47,7 +47,7 @@ class JudgeAgent(AgentBase):
         """加载判断代理所需的所有提示词"""
         # 加载判断代理的提示词
         judge_examples = [
-            load_prompt(f"prompt/judge/judge_example_{i}.md") for i in range(1, 7)
+            load_prompt(f"prompt/judge/judge_example_{i}.md") for i in range(1, 5)
         ]
         
         judge_prompt = load_prompt(
@@ -56,8 +56,6 @@ class JudgeAgent(AgentBase):
             judge_example_2=judge_examples[1],
             judge_example_3=judge_examples[2],
             judge_example_4=judge_examples[3],
-            judge_example_5=judge_examples[4],
-            judge_example_6=judge_examples[5],
         )
         
         return judge_prompt
@@ -66,7 +64,7 @@ class JudgeAgent(AgentBase):
         """加载包含特定模式信息的判断代理提示词"""
         # 加载判断代理的提示词
         judge_examples = [
-            load_prompt(f"prompt/judge/judge_example_{i}.md") for i in range(1, 7)
+            load_prompt(f"prompt/judge/judge_example_{i}.md") for i in range(1, 5)
         ]
         
         judge_prompt = load_prompt(
@@ -76,33 +74,21 @@ class JudgeAgent(AgentBase):
             judge_example_2=judge_examples[1],
             judge_example_3=judge_examples[2],
             judge_example_4=judge_examples[3],
-            judge_example_5=judge_examples[4],
-            judge_example_6=judge_examples[5],
         )
         
         return judge_prompt
         
     def build_judge_user_prompt(self, context, judge_history, round_id=1):
         """构建判断代理的用户提示词"""
-        # 拼接变量信息、操作信息、代码内容
-        judge_context_info = (
+        flow = self.format_control_flow_info(context.get("control_flow_data"))
+        flow_section = f"\n### Control Flow Information:\n{flow}\n" if flow else ""
+        return (
             f"Global Variables to Focus on:\n[{context['variables_text']}]\n\n"
             f"The global variable read/write operations, line numbers, and function information are as follows:\n{context['operations_text']}\n"
-            f"\nThe code to analyze is:\n```c\n{context['code_str']}\n```\n"
+            f"{flow_section}"
+            f"\nThe code to analyze is:\n```c\n{context['code_str']}\n```\n\n"
+            f"{judge_history}\n"
         )
-        
-        if round_id == 1:
-            judge_user_prompt = (
-                f"{judge_context_info}\n"
-                f"{judge_history}\n"
-            )
-        else:
-            judge_user_prompt = (
-                f"{judge_context_info}\n"
-                f"{judge_history}\n"
-            )
-            
-        return judge_user_prompt
         
     def format_history_for_round(self, history):
         """格式化最近一轮的历史记录"""

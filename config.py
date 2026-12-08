@@ -1,4 +1,5 @@
 # config.py
+import os
 
 # Model path (local model path)
 MODEL_PATH = "/path/to/your/local/model/Qwen2.5-Math-7B-Instruct"
@@ -68,13 +69,22 @@ API_KEYS = [
     "your_key_10"
 ]
 
+# Override the online endpoint for this process only.
+if os.getenv("CLOVER_API_HOST"):
+    API_HOST = os.environ["CLOVER_API_HOST"]
+if os.getenv("CLOVER_API_MODEL"):
+    API_MODEL = os.environ["CLOVER_API_MODEL"]
+    AGENT_MODELS = dict.fromkeys(AGENT_MODELS, API_MODEL)
+if os.getenv("CLOVER_API_KEY"):
+    API_KEYS = [os.environ["CLOVER_API_KEY"]]
+
 # Compatibility with legacy code
 API_AUTH = API_KEYS[0]  # Use first key by default
 
 # File path configuration
 BASE_SRC_PATH = './dataset/c-src/'
-RESPONSE_PATH = './output/claude-4-sonnet'
+RESPONSE_PATH = os.environ.get("CLOVER_OUTPUT", "./output/claude-4-sonnet")
 NUM_RESPONSES = 1
-MAX_NEW_TOKENS = 65536
+MAX_NEW_TOKENS = int(os.environ.get("CLOVER_MAX_TOKENS", "65536"))
 # MAX_NEW_TOKENS = 8192
-BATCH_SIZE = 32 
+BATCH_SIZE = 32

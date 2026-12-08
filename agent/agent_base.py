@@ -57,3 +57,44 @@ class AgentBase:
         except Exception as e:
             self.add_message("error", f"Async processing failed: {str(e)}")
             raise
+
+    def format_control_flow_info(self, control_flow_data):
+        """格式化控制流信息为可读文本"""
+        if not control_flow_data:
+            return ""
+
+        # 提取函数和调用图信息
+        functions = control_flow_data.get("functions", [])
+        call_graph = control_flow_data.get("call_graph", [])
+
+        if not functions and not call_graph:
+            return ""
+
+        lines = []
+
+        # 格式化函数信息
+        if functions:
+            lines.append("### Function Analysis:")
+            defined_funcs = [f for f in functions if f.get("type") == "defined"]
+            external_funcs = [f for f in functions if f.get("type") == "external"]
+
+            if defined_funcs:
+                lines.append("**Defined Functions:**")
+                for func in defined_funcs:
+                    lines.append(f"  - {func['name']}")
+
+            if external_funcs:
+                lines.append("**External Functions:**")
+                for func in external_funcs:
+                    lines.append(f"  - {func['name']}")
+
+        # 格式化调用图信息
+        if call_graph:
+            lines.append("\n### Call Graph Relationships:")
+            for call in call_graph:
+                caller = call.get("caller", "")
+                callee = call.get("callee", "")
+                if caller and callee:
+                    lines.append(f"  {caller} -> {callee}")
+
+        return "\n".join(lines)

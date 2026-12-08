@@ -34,6 +34,16 @@ def add_line_numbers(lines):
     """
     return [f"{i+1}: {line.strip()}" for i, line in enumerate(lines)]
 
+def add_line_numbers_with_original_mapping(lines, original_to_filtered):
+    original = {int(v): int(k) for k, v in original_to_filtered.items()}
+    return [f"{original[n]}: {line.strip()}" for n, line in enumerate(lines, 1)]
+
+
+def get_clang_args_with_sysroot():
+    sysroot = os.environ.get("SDKROOT")
+    return ["-isysroot", sysroot] if sysroot else []
+
+
 def load_prompt(path: str, **kwargs) -> str:
     """
     Load a prompt file (markdown/txt) and format it with given keyword arguments.
