@@ -2,6 +2,12 @@
 
 import re
 
+
+def _source_line_number(line, position):
+    match = re.match(r"^(\d+):\s", line)
+    return int(match[1]) if match else position
+
+
 def extract_function_calls_with_lines(code_lines, target_functions):
     """从代码中提取指定函数的调用位置和行号"""
     function_calls = []
@@ -13,7 +19,7 @@ def extract_function_calls_with_lines(code_lines, target_functions):
             pattern = rf'\b{re.escape(func_name)}\s*\('
             if re.search(pattern, line_content):
                 function_calls.append({
-                    "line": i,
+                    "line": _source_line_number(line, i),
                     "function": func_name,
                     "content": line_content
                 })
@@ -77,60 +83,10 @@ def annotate_code(code_lines, operations, focus_variables=None, function_calls=N
                 else:
                     line_annotations[line_num].append(f"Call {func_name}")
     
-    annotated_code = code_lines.copy()
-    for line_num, annotations in line_annotations.items():
-        if 0 <= line_num-1 < len(annotated_code):
-            combined_annotation = " // " + ". ".join(annotations) + "."
-            annotated_code[line_num-1] = annotated_code[line_num-1] + combined_annotation
-    return annotated_code
-
-    # 处理变量操作
-    for operation in operations:
-        parts = operation.split(", ")
-        if len(parts) >= 3:
-            var_info_parts = parts[0].split(":")
-            var_name = var_info_parts[0].strip()
-            
-            # 如果指定了焦点变量，只处理焦点变量的操作
-            if focus_variables and var_name not in focus_variables:
-                continue
-                
-            line_match = re.search(r'line (\d+)', parts[0])
-            if line_match:
-                line_num = int(line_match.group(1))
-                op_type = parts[1].strip()
-                
-                # 将操作类型映射为更清晰的描述
-                operation_mapping = {
-                    'load': 'Read operation',
-                    'store': 'Write operation'
-                }
-                display_op = operation_mapping.get(op_type, op_type)
-                
-                if line_num not in line_annotations:
-                    line_annotations[line_num] = []
-                line_annotations[line_num].append(f"{display_op} on {var_name}")
-    
-    # 处理函数调用（如果提供）
-    if function_calls:
-        for func_call in function_calls:
-            line_num = func_call.get("line")
-            func_name = func_call.get("function")
-            if line_num and func_name:
-                if line_num not in line_annotations:
-                    line_annotations[line_num] = []
-                
-                # 为中断控制函数添加特殊注释
-                if func_name == "disable_isr":
-                    line_annotations[line_num].append("Disable interrupt")
-                elif func_name == "enable_isr":
-                    line_annotations[line_num].append("Enable interrupt")
-                else:
-                    line_annotations[line_num].append(f"Call {func_name}")
-    
-    annotated_code = code_lines.copy()
-    for line_num, annotations in line_annotations.items():
-        if 0 <= line_num-1 < len(annotated_code):
-            combined_annotation = " // " + ". ".join(annotations) + "."
-            annotated_code[line_num-1] = annotated_code[line_num-1] + combined_annotation
+    annotated_code = []
+    for position, line in enumerate(code_lines, 1):
+        annotations = line_annotations.get(_source_line_number(line, position))
+        if annotations:
+            line += " // " + ". ".join(annotations) + "."
+        annotated_code.append(line)
     return annotated_code

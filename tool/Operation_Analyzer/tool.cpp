@@ -77,6 +77,7 @@ int findNumberInEnbleFun(Module *M)
                 cnt++;
                 for (auto &inst : bb)
                 {
+                    if (!inst.getDebugLoc()) continue;
                     // errs() << inst.getOpcodeName();
                     //  检查是否是调用指令(call)
                     if (!strncmp(inst.getOpcodeName(), "call", 4))
@@ -144,6 +145,7 @@ int findNumberInitFun(Module *M)
                 cnt++;
                 for (auto &inst : bb)
                 {
+                    if (!inst.getDebugLoc()) continue;
                     // errs() << inst.getOpcodeName();
                     if (!strncmp(inst.getOpcodeName(), "call", 4))
                     {
@@ -227,6 +229,7 @@ std::map<std::string, std::vector<std::vector<std::string>>> exactAllFunInfo(Mod
                 // 遍历基本块中的所有指令
                 for (auto &inst : bb)
                 {
+                    if (!inst.getDebugLoc()) continue;
 
                     std::vector<std::string> temp;
 
@@ -618,6 +621,7 @@ void exactBasicInfoFun(Function *f, int g_count, int g_init)
                 // bb 是一个基本块(Basic Block)，包含了一系列LLVM IR指令
                 //  inst 是每一条LLVM IR指令的引用
                 {
+                    if (!inst.getDebugLoc()) continue;
                     // bool inLoop = false; // 标记是否在循环中
 
                     // 检查是否是循环结构
@@ -996,6 +1000,7 @@ void exactBasicInfoFun(Function *f, int g_count, int g_init)
             // std::cout << "  BasicBlock: " << bb.getName().str() << std::endl;
             for (auto &inst : bb)
             {
+                if (!inst.getDebugLoc()) continue;
                 std::vector<std::string> temp;
 
                 if (!strncmp(inst.getOpcodeName(), "getelementptr", 4))

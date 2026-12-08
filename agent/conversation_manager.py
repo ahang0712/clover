@@ -122,8 +122,9 @@ class ConversationManager(AgentBase):
             # 加载判断代理提示词
             judge_system_prompt = self.judge_agent.load_judge_prompts_with_pattern(pattern_info)
             
-            # 多轮对话循环（最多3轮）
-            while round_id < 3:
+            # 每一轮由 Judge 复核，包括 Expert 第三轮的输出。
+            max_rounds = len(self.expert_purposes)
+            while round_id <= max_rounds:
                 # 格式化历史记录
                 judge_history = self.judge_agent.format_history_for_round(history)
                 
@@ -160,6 +161,9 @@ class ConversationManager(AgentBase):
                 intermediate_responses += f"[Judge R{round_id}] ({judge_history_item['purpose']})\n{response_judge}\n\n"
                 # 打印判断代理输出
                 print(f"\n{'='*50}\n[Judge R{round_id}] ({judge_history_item['purpose']})\n{'-'*50}\n{response_judge}\n{'='*50}\n")
+
+                if round_id == max_rounds:
+                    break
                 
                 # 构建专家代理后续提示
                 expert_history = self.judge_agent.format_history_for_round(history)
