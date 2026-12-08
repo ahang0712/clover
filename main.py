@@ -9,7 +9,6 @@ from utils import read_file, read_json, add_line_numbers, add_line_numbers_with_
 from defect_patterns import PATTERN_REGEX, PATTERNS
 from code_parser import extract_variable_operations, annotate_code, extract_function_calls_with_lines
 from api_client import APIClient
-from thinking_config import get_config  # 导入thinking配置
 # 导入代码过滤模块
 try:
     from tool.Highlight.code_filter import filter_code_file as highlight_filter_code_file
@@ -96,13 +95,23 @@ def filter_code_for_analysis(code_lines, input_file_path, strict_mode=True):
     # 如果过滤失败，返回原始代码和None映射
     return code_lines, None
 
-def generate_project_analysis_report(project_structure, dependency_analysis, plan_result, args):
+def generate_project_analysis_report(
+    project_structure,
+    dependency_analysis,
+    plan_result,
+    args,
+    merge_result=None,
+    expert_results=None,
+    review_summary=None,
+    mapped_defects=None,
+):
     """生成项目级别分析报告"""
     report = f"""# Project Analysis Report
 
 ## Project Information
 - **Project Path**: {args.project_path}
 - **Merge Strategy**: {args.merge_strategy}
+- **Max Total Lines**: {args.max_total_lines}
 - **Analysis Date**: {time.strftime('%Y-%m-%d %H:%M:%S')}
 
 ## Project Structure Summary
@@ -124,12 +133,24 @@ def generate_project_analysis_report(project_structure, dependency_analysis, pla
         for main_file in project_structure['main_files']:
             rel_path = os.path.relpath(main_file, args.project_path)
             report += f"- {rel_path}\n"
+
+    if merge_result:
+        report += f"""
+## Code Merge Summary
+- **Strategy**: {merge_result.get('strategy', args.merge_strategy)}
+- **Max Total Lines**: {merge_result.get('max_total_lines', args.max_total_lines)}
+- **Merged Total Lines**: {merge_result.get('total_lines', 0)} (original: {merge_result.get('original_total_lines', 0)})
+- **Truncated**: {merge_result.get('truncated', False)}
+- **Files Included ({merge_result.get('files_included', 0)})**: {', '.join(merge_result.get('included_files', [])) or 'None'}
+- **Files Excluded ({len(merge_result.get('excluded_files', []))})**: {', '.join(merge_result.get('excluded_files', [])) or 'None'}
+"""
     
     # 依赖分析部分
     report += f"""
 ## Cross-File Dependency Analysis
 - **Global Variables Found**: {len(dependency_analysis['symbol_table']['globals'])}
 - **Functions Defined**: {len(dependency_analysis['symbol_table']['functions'])}
+- **Cross-File Function Calls**: {len(dependency_analysis.get('cross_file_calls', []))}
 - **Cross-File Race Risks**: {len(dependency_analysis['cross_file_race_risks'])}
 
 ### Potential Race Conditions
@@ -157,6 +178,39 @@ def generate_project_analysis_report(project_structure, dependency_analysis, pla
                         report += f"- {key}: {value}\n"
                     elif isinstance(value, list) and len(value) < 10:
                         report += f"- {key}: {len(value)} items\n"
+
+    if mapped_defects:
+        report += "\n### Highlighted Candidate Defects (Mapped to Original Files)\n"
+        for idx, defect in enumerate(mapped_defects, 1):
+            locs = ", ".join(
+                f"{m['file']}:{m['line']} (merged L{orig_ln})" if m else f"merged L{orig_ln}"
+                for orig_ln, m in zip(defect.get("lines", []), defect.get("original_locations", []))
+            )
+            report += (
+                f"- **Candidate {idx}**: `{defect.get('sharedVariable', 'unknown')}` "
+                f"`{defect.get('type', 'unknown')}` ({' -> '.join(defect.get('accessPattern', []))}) "
+                f"at {locs}\n"
+            )
+
+    if review_summary is not None:
+        report += f"""
+## Expert-Judge Review Summary
+- **Planned Tasks**: {review_summary.get('planned', 0)}
+- **Succeeded Tasks**: {review_summary.get('succeeded', 0)}
+- **Failed Tasks**: {review_summary.get('failed', 0)}
+- **Uncompleted Tasks**: {review_summary.get('uncompleted', 0)}
+"""
+
+    if expert_results:
+        report += "\n### Expert-Judge Task Transcripts\n"
+        for task_id, task_res in expert_results.items():
+            report += f"\n#### {task_id}\n"
+            if isinstance(task_res, (list, tuple)) and len(task_res) >= 2:
+                defect_mode, transcript = task_res[0], str(task_res[1])
+                report += f"- **Mode**: {defect_mode}\n\n"
+                report += "```text\n" + transcript.strip() + "\n```\n"
+            else:
+                report += f"- Result: {task_res}\n"
     
     report += f"""
 ## Recommendations
@@ -482,103 +536,464 @@ async def main():
         return await handle_batch_mode(args)
 
 async def handle_project_mode(args):
-    """处理项目模式分析"""
+    """处理项目模式分析（完整 ProjectScanner -> CrossFileAnalyzer -> CodeMerger -> Plan -> Expert -> Judge 流水线）"""
     from preprocessing.core.project_scanner import ProjectScanner
     from preprocessing.analyzers.cross_file_analyzer import CrossFileAnalyzer
     from preprocessing.core.code_merger import CodeMerger
-    
+
+    analysis_start_time = time.time()
+
     try:
         # 验证项目路径
         if not os.path.exists(args.project_path):
             print(f"[Error] 项目路径不存在: {args.project_path}")
-            return
-        
+            raise SystemExit(1)
+
         if not os.path.isdir(args.project_path):
             print(f"[Error] 项目路径不是目录: {args.project_path}")
-            return
-        
+            raise SystemExit(1)
+
         print(f"[Debug] 开始项目级别分析")
-        
+
         # 初始化API客户端（暂时禁用thinking，待API提供商支持后启用）
-        api_client = APIClient(thinking_config=get_config("disabled"))
+        api_client = APIClient()
         if args.force_local_tools:
             api_client.set_force_local_tools(True)
-        
+
         # 获取模型
         local_model = api_client.local_model if api_client.model_type == "local" else None
         plan_model = AGENT_MODELS.get("plan", api_client.model) if api_client.model_type == "online" else local_model
-        
+
         # 创建输出目录
-        project_name = os.path.basename(args.project_path.rstrip('/'))
+        project_name = os.path.basename(os.path.normpath(args.project_path)) or "project"
         project_response_path = os.path.join(RESPONSE_PATH, f"project_{project_name}")
         os.makedirs(project_response_path, exist_ok=True)
-        
-        # 1. 项目扫描和依赖分析
+
+        # 1. 项目扫描、跨文件依赖分析与代码合并
         print(f"[Debug] 开始项目扫描和依赖分析")
         scanner = ProjectScanner(args.project_path)
         cross_analyzer = CrossFileAnalyzer(args.project_path)
-        
-        # 创建代码合并器（使用用户指定的行数限制）
         merger = CodeMerger(max_total_lines=args.max_total_lines)
-        
+
         # 保存项目结构分析
         project_structure = scanner.analyze_project_structure()
         structure_file = os.path.join(project_response_path, "project_structure.json")
         with open(structure_file, "w", encoding='utf-8') as f:
             json.dump(project_structure, f, indent=2, ensure_ascii=False)
-        
+
         # 保存跨文件依赖分析
         dependency_analysis = cross_analyzer.analyze_project_dependencies()
         dependency_file = os.path.join(project_response_path, "dependency_analysis.json")
         with open(dependency_file, "w", encoding='utf-8') as f:
             json.dump(dependency_analysis, f, indent=2, ensure_ascii=False)
-        
+
         # 生成依赖报告
         dependency_report = cross_analyzer.get_dependency_report()
         report_file = os.path.join(project_response_path, "dependency_report.md")
         with open(report_file, "w", encoding='utf-8') as f:
             f.write(dependency_report)
-        
+
+        # 合并项目代码并落盘，供本地 LLVM 工具和后续多 Agent 统一使用
+        merge_result = merger.merge_project_code(args.project_path, args.merge_strategy)
+        merged_c_file = os.path.join(project_response_path, f"{project_name}_merged.c")
+        with open(merged_c_file, "w", encoding='utf-8') as f:
+            f.write(merge_result["code"])
+
+        merge_metadata = {
+            "strategy": merge_result["strategy"],
+            "max_total_lines": merge_result["max_total_lines"],
+            "total_lines": merge_result["total_lines"],
+            "original_total_lines": merge_result["original_total_lines"],
+            "truncated": merge_result["truncated"],
+            "files_included": merge_result["files_included"],
+            "included_files": merge_result["included_files"],
+            "excluded_files": merge_result["excluded_files"],
+            "merged_file": merged_c_file,
+            "line_map": merge_result["line_map"],
+        }
+        merge_meta_file = os.path.join(project_response_path, "merge_metadata.json")
+        with open(merge_meta_file, "w", encoding='utf-8') as f:
+            json.dump(merge_metadata, f, indent=2, ensure_ascii=False)
+
         print(f"[Debug] 项目分析完成，结果保存到: {project_response_path}")
         print(f"  - C文件数量: {len(project_structure['c_files'])}")
         print(f"  - 头文件数量: {len(project_structure['h_files'])}")
         print(f"  - 总大小: {project_structure['total_size']} 字节")
         print(f"  - 主函数文件: {len(project_structure['main_files'])}")
-        
+        print(f"  - 跨文件函数调用: {len(dependency_analysis.get('cross_file_calls', []))}")
+        print(f"  - 跨文件竞态风险: {len(dependency_analysis['cross_file_race_risks'])}")
+        print(
+            f"[Debug] 代码合并完成: strategy={merge_result['strategy']}, "
+            f"lines={merge_result['total_lines']}/{merge_result['max_total_lines']}, "
+            f"files_included={merge_result['files_included']}, truncated={merge_result['truncated']}"
+        )
+        print(f"  - 合并文件: {merged_c_file}")
+
+        # 过滤并添加与 merged_c_file 一致的原始行号（确保与 LLVM 工具行号一一对应）
+        merged_code_lines = merge_result["code"].splitlines()
+        filtered_lines, line_mapping = filter_code_for_analysis(
+            merged_code_lines, merged_c_file, strict_mode=True
+        )
+        if line_mapping:
+            code_with_lines = add_line_numbers_with_original_mapping(filtered_lines, line_mapping)
+            print(f"[Debug] 项目合并代码使用原始行号，映射关系: {len(line_mapping)} 行")
+        else:
+            code_with_lines = add_line_numbers(filtered_lines)
+            print(f"[Debug] 项目合并代码使用连续行号")
+        initial_code_str = "\n".join(code_with_lines)
+
         # 2. 使用Plan Agent进行项目级别分析
         print(f"[Debug] 开始Plan Agent项目级别分析")
-        plan_agent = PlanAgent(api_client, plan_model, 
-                              original_file_name=None, 
-                              project_path=args.project_path)
-        
-        # 执行项目级别工具决策（代码会在PlanAgent内部自动合并）
-        plan_result = await plan_agent.decide_tools(code=None, merge_strategy=args.merge_strategy)
-        
+        plan_agent = PlanAgent(
+            api_client,
+            plan_model,
+            original_file_name=merged_c_file,
+            project_path=args.project_path,
+            max_total_lines=args.max_total_lines,
+            output_dir=project_response_path,
+        )
+
+        # 执行项目级别工具决策与静态分析
+        plan_result = await plan_agent.decide_tools(
+            code=initial_code_str, merge_strategy=args.merge_strategy
+        )
+        plan_result["merge_metadata"] = merge_metadata
+
+        operation_data = plan_result.get("outputs", {}).get("Operation_Analyzer") or (
+            plan_result.get("facts", {}).get("Operation_Analyzer", {})
+        )
+        accesses = operation_data.get("MAIN_INFO", []) + operation_data.get("ISR_INFO", [])
+        print(f"[Debug] Operation Analyzer: {len(accesses)} 条读写记录")
+
         # 保存Plan Agent分析结果
         plan_result_file = os.path.join(project_response_path, "plan_analysis.json")
         with open(plan_result_file, "w", encoding='utf-8') as f:
             json.dump(plan_result, f, indent=2, ensure_ascii=False)
-        
+
         print(f"[Debug] Plan Agent分析完成")
         print(f"  - 使用工具: {', '.join(plan_result['used_tools'])}")
         print(f"  - 工具序列: {', '.join(plan_result['tool_sequence'])}")
-        
-        # 3. 生成项目级别分析报告
+
+        # 解析并保存 Expert-Judge 任务计划
+        expert_tasks = []
+        try:
+            expert_json_data = plan_result.get("expert_judge_json") or plan_result.get("expert_json")
+            if expert_json_data:
+                expert_data = json.loads(expert_json_data)
+                expert_tasks = expert_data.get("expert_tasks", []) or expert_data.get("expert_judge_tasks", [])
+                if expert_tasks:
+                    expert_plan_file = os.path.join(project_response_path, f"{project_name}_expert-plan.json")
+                    with open(expert_plan_file, "w", encoding='utf-8') as f:
+                        json.dump(expert_data, f, indent=2, ensure_ascii=False)
+                    print(f"[Debug] Expert-judge计划保存到: {expert_plan_file}")
+        except Exception as e:
+            print(f"[Warning] 解析expert任务失败: {str(e)}")
+
+        # 将 Defect_Highlight 的合并行号映射回原始项目文件与行号
+        raw_defects = plan_result.get("facts", {}).get("Defect_Highlight", {}).get("defects", [])
+        mapped_defects = []
+        for defect in raw_defects:
+            d_copy = dict(defect)
+            d_copy["original_locations"] = [
+                CodeMerger.map_merged_line(merge_result["line_map"], int(ln))
+                for ln in defect.get("lines", [])
+            ]
+            mapped_defects.append(d_copy)
+
+        defects_found = len(raw_defects) > 0
+        expert_results = {}
+        successful_tasks = 0
+        failed_tasks = 0
+        task_timings = []
+        parallel_total_time = 0.0
+        parallel_start_time = None
+        all_start_times = []
+        all_end_times = []
+        serial_estimated_time = 0.0
+        actual_parallel_duration = 0.0
+
+        # 3. 执行 Expert -> Judge 多轮审查
+        if not defects_found:
+            print("[INFO] Defect Highlight没有发现任何缺陷")
+            print("No defects.")
+        else:
+            print(f"[INFO] Defect Highlight发现 {len(raw_defects)} 个缺陷，继续进行Expert分析")
+            if expert_tasks:
+                print(f"[Expert–Judge] Plan 分派了 {len(expert_tasks)} 个审查任务")
+
+                expert_model = (
+                    AGENT_MODELS.get("plan", api_client.model)
+                    if api_client.model_type == "online"
+                    else local_model
+                )
+
+                annotation_operations = list(dict.fromkeys(
+                    f"{item['variable']}: line {item['line']}, {item['operation']}, {item.get('function', '')}"
+                    for item in accesses
+                ))
+                target_functions = ["disable_isr", "enable_isr", "init", "idlerun"]
+                function_calls = extract_function_calls_with_lines(code_with_lines, target_functions)
+                print(f"[Debug] 提取到 {len(function_calls)} 个函数调用")
+
+                context_base = {
+                    "variables_text": "",
+                    "operations_text": "",
+                    "code_str": initial_code_str,
+                    "plan_facts": plan_result["facts"],
+                    "expert_tasks": expert_tasks,
+                    "control_flow_data": plan_result["facts"].get("control_flow_data", {}),
+                    "defects_data": raw_defects,
+                }
+
+                review_slots = asyncio.Semaphore(min(4, len(expert_tasks)))
+                print(f"[Expert–Judge] 审查并发上限 {min(4, len(expert_tasks))}")
+                start_event = asyncio.Event()
+
+                async def run_project_expert_task(i, task):
+                    task_prepare_time = time.time()
+                    await start_event.wait()
+                    task_real_start_time = time.time()
+                    prepare_wait_time = task_real_start_time - task_prepare_time
+
+                    try:
+                        access_pattern = task.get("accessPattern", [])
+                        if access_pattern == ["Read", "Write", "Read"]:
+                            defect_mode = "RWR"
+                        elif access_pattern == ["Read", "Write", "Write"]:
+                            defect_mode = "RWW"
+                        elif access_pattern == ["Write", "Write", "Read"]:
+                            defect_mode = "WWR"
+                        elif access_pattern == ["Write", "Read", "Write"]:
+                            defect_mode = "WRW"
+                        else:
+                            defect_mode = "RWR"
+
+                        task_id = f"expert_task_{i+1}"
+                        pattern_response_file = os.path.join(
+                            project_response_path, f"{project_name}_{task_id}_response.txt"
+                        )
+                        context = context_base.copy()
+                        context["response_file_path"] = pattern_response_file
+
+                        task_vars = task.get("sharedVariables") or task.get("variables", [])
+                        context["code_str"] = "\n".join(
+                            annotate_code(code_with_lines, annotation_operations, task_vars, function_calls)
+                        )
+
+                        if task_vars:
+                            context["variables_text"] = ", ".join(task_vars)
+                            relevant_operations = []
+                            for access in accesses:
+                                if access.get("variable") in task_vars:
+                                    operation_type = "Write" if access.get("operation") == "store" else "Read"
+                                    relevant_operations.append(
+                                        f"Line {access.get('line')}: {operation_type} {access.get('variable')} in {access.get('function')}"
+                                    )
+                            context["operations_text"] = "\n".join(relevant_operations)
+
+                            task_defects = [
+                                d for d in raw_defects
+                                if d.get("sharedVariable", "") in task_vars and d.get("type", "") == defect_mode
+                            ]
+                            if task_defects:
+                                defect_lines = ["Defect Highlight Results for assigned variables:"]
+                                for j, defect in enumerate(task_defects, 1):
+                                    variable = defect.get("sharedVariable", "unknown")
+                                    defect_type = defect.get("type", "unknown")
+                                    d_pattern = defect.get("accessPattern", [])
+                                    d_lines = defect.get("lines", [])
+                                    is_array_access = defect.get("isArrayAccess", [])
+                                    array_info = defect.get("arrayInfo", [])
+
+                                    defect_lines.append(f"  Defect {j}:")
+                                    defect_lines.append(f"    Variable: {variable}")
+                                    defect_lines.append(f"    Type: {defect_type}")
+                                    defect_lines.append(f"    Access Pattern: {' -> '.join(d_pattern)}")
+                                    defect_lines.append(f"    Line Numbers: {', '.join(map(str, d_lines))}")
+
+                                    if is_array_access and array_info and len(is_array_access) == len(array_info):
+                                        array_indices = []
+                                        for is_array, info in zip(is_array_access, array_info):
+                                            if is_array and info and info.strip():
+                                                if '][' in info:
+                                                    array_indices.append(f"{variable}[{info}")
+                                                else:
+                                                    array_indices.append(f"{variable}[{info}]")
+                                            else:
+                                                array_indices.append("-")
+                                        if any(idx != "-" for idx in array_indices):
+                                            defect_lines.append(f"    Array Indices: {', '.join(array_indices)}")
+                                    defect_lines.append("")
+                                context["defects_text"] = "\n".join(defect_lines)
+                            else:
+                                context["defects_text"] = "No specific defects highlighted for the assigned variables."
+
+                        task_api_client = APIClient()
+                        if task_api_client.api_keys:
+                            task_api_client.current_key_index = i % len(task_api_client.api_keys)
+                        if args.force_local_tools:
+                            task_api_client.set_force_local_tools(True)
+
+                        task_conversation_manager = ConversationManager(task_api_client, expert_model)
+                        async with review_slots:
+                            conversation_start_time = time.time()
+                            print(f"[Expert–Judge] {time.strftime('%H:%M:%S')} 开始任务 {i+1}/{len(expert_tasks)} ({defect_mode})")
+                            result = await task_conversation_manager.run_conversation(
+                                defect_mode, context, conversation_start_time
+                            )
+
+                        task_end_time = time.time()
+                        conversation_duration = task_end_time - conversation_start_time
+                        total_task_duration = task_end_time - task_real_start_time
+                        print(f"[Performance] 任务 {i+1} ({defect_mode}) 完成，耗时 {conversation_duration:.2f}s，结果保存到: {pattern_response_file}")
+
+                        return task_id, {
+                            "result": result,
+                            "timing": {
+                                "prepare_time": task_prepare_time,
+                                "real_start_time": task_real_start_time,
+                                "end_time": task_end_time,
+                                "prepare_wait_duration": prepare_wait_time,
+                                "conversation_duration": conversation_duration,
+                                "total_task_duration": total_task_duration,
+                            },
+                            "task_info": {
+                                "defect_mode": defect_mode,
+                                "variables": task_vars,
+                                "access_pattern": access_pattern,
+                            },
+                        }
+                    except Exception as e:
+                        task_id = f"expert_task_{i+1}"
+                        print(f"[Error] 项目模式 Expert-judge 任务 {i+1} 执行失败: {str(e)}")
+                        return task_id, {"error": str(e)}
+
+                parallel_start_time = time.time()
+                running_tasks = [
+                    asyncio.create_task(run_project_expert_task(i, task))
+                    for i, task in enumerate(expert_tasks)
+                ]
+                await asyncio.sleep(0.1)
+                start_event.set()
+                task_results = await asyncio.gather(*running_tasks, return_exceptions=True)
+                parallel_total_time = time.time() - parallel_start_time
+
+                for result in task_results:
+                    if isinstance(result, Exception):
+                        print(f"[Error] Expert-judge任务执行过程中发生异常: {str(result)}")
+                        failed_tasks += 1
+                    else:
+                        task_id, task_result_with_timing = result
+                        if "error" in task_result_with_timing:
+                            expert_results[task_id] = task_result_with_timing
+                            failed_tasks += 1
+                            continue
+                        actual_task_result = task_result_with_timing["result"]
+                        timing_info = task_result_with_timing["timing"]
+                        task_info = task_result_with_timing["task_info"]
+
+                        expert_results[task_id] = actual_task_result
+                        _, transcript = actual_task_result
+                        if "[System" in transcript or transcript.startswith("Error:"):
+                            failed_tasks += 1
+                        else:
+                            successful_tasks += 1
+
+                        task_timings.append({
+                            "task_id": task_id,
+                            "defect_mode": task_info["defect_mode"],
+                            "variables": task_info["variables"],
+                            "timing": timing_info,
+                        })
+                        all_start_times.append(timing_info["real_start_time"])
+                        all_end_times.append(timing_info["end_time"])
+
+                print(f"[Expert–Judge] 审查结束，成功 {successful_tasks}，失败 {failed_tasks}")
+                if task_timings and all_start_times and all_end_times:
+                    actual_parallel_duration = max(all_end_times) - min(all_start_times)
+                    serial_estimated_time = sum(t["timing"]["conversation_duration"] for t in task_timings)
+                    timing_stats_file = os.path.join(project_response_path, f"{project_name}_timing_statistics.json")
+                    timing_stats = {
+                        "summary": {
+                            "total_tasks": len(task_timings),
+                            "total_parallel_time": parallel_total_time,
+                            "average_conversation_time": serial_estimated_time / len(task_timings),
+                            "max_conversation_time": max(t["timing"]["conversation_duration"] for t in task_timings),
+                            "min_conversation_time": min(t["timing"]["conversation_duration"] for t in task_timings),
+                            "parallel_efficiency": serial_estimated_time / actual_parallel_duration if actual_parallel_duration > 0 else 0,
+                        },
+                        "task_details": task_timings,
+                        "timestamps": {
+                            "parallel_start": parallel_start_time,
+                            "actual_parallel_start": min(all_start_times),
+                            "actual_parallel_end": max(all_end_times),
+                        },
+                    }
+                    with open(timing_stats_file, "w", encoding='utf-8') as f:
+                        json.dump(timing_stats, f, indent=2, ensure_ascii=False)
+                    print(f"[Debug] 时间统计信息保存到: {timing_stats_file}")
+            else:
+                print(f"[Info] 没有发现expert任务，跳过Expert对话")
+
+        review_summary = {
+            "planned": len(expert_tasks),
+            "succeeded": successful_tasks,
+            "failed": failed_tasks,
+            "uncompleted": len(expert_tasks) - successful_tasks - failed_tasks,
+        }
+
+        # 4. 保存完整 JSON 汇总结果与 Markdown 报告
+        complete_result = {
+            "project_metadata": {
+                "project_name": project_name,
+                "project_path": args.project_path,
+                "merge_strategy": args.merge_strategy,
+                "max_total_lines": args.max_total_lines,
+                "execution_time_seconds": round(time.time() - analysis_start_time, 3),
+            },
+            "project_structure": project_structure,
+            "dependency_analysis": dependency_analysis,
+            "merge_metadata": merge_metadata,
+            "plan_analysis": plan_result,
+            "mapped_defects": mapped_defects,
+            "expert_results": expert_results,
+            "review_summary": review_summary,
+        }
+        complete_analysis_file = os.path.join(project_response_path, f"{project_name}_complete_analysis.json")
+        with open(complete_analysis_file, "w", encoding='utf-8') as f:
+            json.dump(complete_result, f, indent=2, ensure_ascii=False)
+
         final_report = generate_project_analysis_report(
-            project_structure, dependency_analysis, plan_result, args
+            project_structure,
+            dependency_analysis,
+            plan_result,
+            args,
+            merge_result=merge_result,
+            expert_results=expert_results,
+            review_summary=review_summary,
+            mapped_defects=mapped_defects,
         )
-        
+
         final_report_file = os.path.join(project_response_path, "project_analysis_report.md")
         with open(final_report_file, "w", encoding='utf-8') as f:
             f.write(final_report)
-        
+
+        if defects_found and (not expert_tasks or successful_tasks != len(expert_tasks)):
+            print(f"[Error] 项目模式 Expert–Judge 审查未完整通过，已保留运行报告: {complete_analysis_file}")
+            raise SystemExit(1)
+
         print(f"[Success] 项目级别分析完成，所有结果保存到: {project_response_path}")
-        return plan_result
-        
+        print(f"  - 完整分析 JSON: {complete_analysis_file}")
+        print(f"  - 项目分析报告 MD: {final_report_file}")
+        return complete_result
+
+    except SystemExit:
+        raise
     except Exception as e:
         print(f"[Error] 项目模式分析失败: {str(e)}")
         import traceback
         traceback.print_exc()
+        raise SystemExit(1) from e
 
 async def handle_single_file_mode(args):
     """处理单文件模式分析"""
@@ -621,7 +1036,7 @@ async def handle_single_file_mode(args):
             print(f"[Debug] 使用连续行号")
         
         # 初始化API客户端（暂时禁用thinking，待API提供商支持后启用）
-        api_client = APIClient(thinking_config=get_config("disabled"))
+        api_client = APIClient()
         if args.force_local_tools:
             api_client.set_force_local_tools(True)
         
@@ -633,47 +1048,11 @@ async def handle_single_file_mode(args):
         initial_code_str = "\n".join(code_with_lines)
         plan_agent = PlanAgent(api_client, plan_model, original_file_name=args.single_file)
         plan_result = await plan_agent.decide_tools(initial_code_str)
-        
-        # 提取操作信息并为代码添加注释
-        operations_list = []
-        try:
-            # 从Plan Agent的Operation_Analyzer原始输出中提取操作信息
-            print(f"[Debug] plan_result keys: {list(plan_result.keys()) if plan_result else 'None'}")
-            outputs = plan_result.get("outputs", {})
-            print(f"[Debug] outputs keys: {list(outputs.keys()) if outputs else 'None'}")
-            operation_analyzer_output = outputs.get("Operation_Analyzer", {})
-            print(f"[Debug] operation_analyzer_output keys: {list(operation_analyzer_output.keys()) if operation_analyzer_output else 'None'}")
-            
-            # Operation_Analyzer的输出结构是直接包含MAIN_INFO和ISR_INFO
-            # 不需要再通过'results'键访问
-            operation_data = operation_analyzer_output
-            print(f"[Debug] operation_data keys: {list(operation_data.keys()) if operation_data else 'None'}")
-            print(f"[Debug] operation_data MAIN_INFO: {operation_data.get('MAIN_INFO', [])}")
-            print(f"[Debug] operation_data ISR_INFO: {operation_data.get('ISR_INFO', [])}")
-            
-            # 收集所有操作信息
-            for main_info in operation_data.get("MAIN_INFO", []):
-                var_name = main_info.get("variable", "")
-                line_num = main_info.get("line", 0)
-                operation = "Write" if main_info.get("operation") == "store" else "Read"
-                function = main_info.get("function", "")
-                operations_list.append(f'{var_name}: line {line_num}, {operation} Operation, {function}')
-            
-            for isr_info in operation_data.get("ISR_INFO", []):
-                var_name = isr_info.get("variable", "")
-                line_num = isr_info.get("line", 0)
-                operation = "Write" if isr_info.get("operation") == "store" else "Read"
-                function = isr_info.get("function", "")
-                operations_list.append(f'{var_name}: line {line_num}, {operation} Operation, {function}')
-            
-            print(f"[Debug] 提取到 {len(operations_list)} 个变量操作，暂不添加注释，等待Plan Agent完成后再添加")
-            
-            # 暂时使用原始代码，注释将在Plan Agent完成后添加
-            code_str = initial_code_str
-                
-        except Exception as e:
-            print(f"[Warning] 添加代码注释失败，使用原始代码: {str(e)}")
-            code_str = initial_code_str
+        operation_data = plan_result.get("outputs", {}).get("Operation_Analyzer") or (
+            plan_result.get("facts", {}).get("Operation_Analyzer", {})
+        )
+        accesses = operation_data.get("MAIN_INFO", []) + operation_data.get("ISR_INFO", [])
+        print(f"[Debug] Operation Analyzer: {len(accesses)} 条读写记录")
         
         # 添加文件分析元数据
         plan_result["file_metadata"] = {
@@ -751,10 +1130,11 @@ async def handle_single_file_mode(args):
         
         # 如果有expert任务，执行Expert对话
         expert_results = {}
+        successful_tasks = failed_tasks = 0
         task_timings = []  # 初始化任务时间统计
         parallel_total_time = 0  # 初始化并行总时间
         if expert_tasks:
-            print(f"[Debug][消融实验] 发现 {len(expert_tasks)} 个expert任务，开始执行Expert对话")
+            print(f"[Expert–Judge] Plan 分派了 {len(expert_tasks)} 个审查任务")
             
             # 为Expert和Judge Agent选择模型
             expert_model = None
@@ -763,96 +1143,19 @@ async def handle_single_file_mode(args):
             else:
                 expert_model = local_model
             
-            # 从expert_tasks中提取焦点变量，只对焦点变量添加注释
-            # 先初始化all_variables用于后备逻辑
-            all_variables = set()
-            # 从operation_data提取所有变量
-            operation_data = plan_result["facts"].get("Operation_Analyzer", {})
-            for item in operation_data.get("MAIN_INFO", []) + operation_data.get("ISR_INFO", []):
-                all_variables.add(item.get("variable", ""))
-            
-            focus_variables = set()
-            print(f"[Debug] plan_result存在: {plan_result is not None}")
-            print(f"[Debug] expert_json存在: {plan_result.get('expert_json') if plan_result else None}")
-            if plan_result and plan_result.get("expert_json"):
-                try:
-                    expert_data = json.loads(plan_result["expert_json"])
-                    print(f"[Debug] expert_data: {expert_data}")
-                    tasks = expert_data.get("tasks", []) or expert_data.get("expert_tasks", [])
-                    print(f"[Debug] tasks: {tasks}")
-                    for task in tasks:
-                        task_vars = task.get("sharedVariables", []) or task.get("variables", [])
-                        print(f"[Debug] task_vars: {task_vars}")
-                        focus_variables.update(task_vars)
-                    print(f"[Debug] 从expert_tasks提取的焦点变量: {focus_variables}")
-                except Exception as e:
-                    print(f"[Warning] 解析expert_tasks失败，使用所有变量作为焦点变量: {str(e)}")
-                    focus_variables = set(all_variables)
-            else:
-                # 如果没有expert_tasks，使用所有变量作为焦点变量
-                print(f"[Debug] 没有expert_json，使用所有变量作为焦点变量")
-                focus_variables = set(all_variables)
-            
-            print(f"[Debug] 最终焦点变量: {focus_variables}")
-            
-            all_variables = set()
-            all_operations = {}
-            
-            # 处理MAIN_INFO
-            for item in operation_data.get("MAIN_INFO", []):
-                var = item["variable"]
-                line = item["line"]
-                operation = item["operation"]
-                all_variables.add(var)
-                if var not in all_operations:
-                    all_operations[var] = []
-                all_operations[var].append(f"Line {line}: {operation} {var}")
-            
-            # 处理ISR_INFO
-            for item in operation_data.get("ISR_INFO", []):
-                var = item["variable"]
-                line = item["line"]
-                operation = item["operation"]
-                all_variables.add(var)
-                if var not in all_operations:
-                    all_operations[var] = []
-                all_operations[var].append(f"Line {line}: {operation} {var}")
-            
-            # 构建unique_operations列表，格式化为annotate_code函数期望的格式
-            unique_operations = []
-            for var in sorted(all_variables):
-                var_operations = all_operations.get(var, [])
-                for op in list(dict.fromkeys(var_operations)):
-                    # 将 "Line 23: load svp_simple_003_001_global_var2" 转换为
-                    # "svp_simple_003_001_global_var2: line 23, load, function"
-                    parts = op.split(": ")
-                    if len(parts) >= 2:
-                        line_part = parts[0]  # "Line 23"
-                        operation_var = parts[1]  # "load svp_simple_003_001_global_var2"
-                        op_parts = operation_var.split(" ", 1)
-                        if len(op_parts) >= 2:
-                            operation = op_parts[0]  # "load"
-                            variable = op_parts[1]   # "svp_simple_003_001_global_var2"
-                            # 格式化为annotate_code期望的格式
-                            formatted_op = f"{variable}: {line_part.lower()}, {operation}, function"
-                            unique_operations.append(formatted_op)
-            
-            print(f"[Debug] 格式化后的unique_operations前5个: {unique_operations[:5]}")
-            
-            # 提取函数调用信息
-            control_flow_data = plan_result["facts"].get("control_flow_data", {})
+            annotation_operations = list(dict.fromkeys(
+                f"{item['variable']}: line {item['line']}, {item['operation']}, {item.get('function', '')}"
+                for item in accesses
+            ))
             target_functions = ["disable_isr", "enable_isr", "init", "idlerun"]  # 需要注释的函数
             function_calls = extract_function_calls_with_lines(code_with_lines, target_functions)
             print(f"[Debug] 提取到 {len(function_calls)} 个函数调用")
-            
-            annotated_code = annotate_code(code_with_lines, unique_operations, focus_variables, function_calls)
-            annotated_code_str = "\n".join(annotated_code)  # 更新为注释后的代码
             
             # 构建分析上下文
             context_base = {
                 "variables_text": "",  # 将在任务循环中设置
                 "operations_text": "",  # 将在任务循环中设置
-                "code_str": annotated_code_str,  # 使用带注释的代码
+                "code_str": initial_code_str,
                 "plan_facts": plan_result["facts"],
                 "expert_tasks": expert_tasks,
                 "control_flow_data": plan_result["facts"].get("control_flow_data", {}),  # 添加control flow数据
@@ -864,17 +1167,8 @@ async def handle_single_file_mode(args):
             
             # 为每个任务创建缺陷模式分析 - 改为并行执行
             if expert_tasks:
-                print(f"[Debug][消融实验] 发现 {len(expert_tasks)} 个expert任务，开始并行执行")
-                
-                # 自动检测并配置最适合的并发模式
-                try:
-                    capability = await api_client.auto_configure_concurrency()
-                    print(f"[Debug] API并发能力检测结果: {capability}")
-                except Exception as e:
-                    print(f"[Warning] 并发能力检测失败，使用安全模式: {str(e)}")
-                    api_client.set_safe_mode()
-                
-                print(f"[Debug] API池信息: {api_client.get_api_pool_info()}")
+                review_slots = asyncio.Semaphore(min(4, len(expert_tasks)))
+                print(f"[Expert–Judge] 审查并发上限 {min(4, len(expert_tasks))}")
                 
                 # 创建所有任务的协程
                 task_coroutines = []
@@ -894,7 +1188,7 @@ async def handle_single_file_mode(args):
                     
                     task_real_start_time = time.time()
                     prepare_wait_time = task_real_start_time - task_prepare_time
-                    print(f"[Timestamp] 任务 {i+1} 🚀 真正开始执行: {time.strftime('%H:%M:%S.%f')[:-3]} (等待耗时: {prepare_wait_time:.3f}s)")
+                    print(f"[Timestamp] 任务 {i+1} 开始准备输入: {time.strftime('%H:%M:%S.%f')[:-3]} (等待耗时: {prepare_wait_time:.3f}s)")
                     
                     # 直接在这里实现任务逻辑，不调用外部函数
                     try:
@@ -918,16 +1212,16 @@ async def handle_single_file_mode(args):
                         
                         # 将任务信息添加到上下文中，让Expert Agent知道要分析的变量
                         # 兼容新旧两种任务格式
-                        task_vars = task.get("sharedVariables", [])  # 传统格式
-                        if not task_vars:
-                            task_vars = task.get("variables", [])  # 新格式
+                        task_vars = task.get("sharedVariables") or task.get("variables", [])
+                        context["code_str"] = "\n".join(
+                            annotate_code(code_with_lines, annotation_operations, task_vars, function_calls)
+                        )
                         
                         if task_vars:
                             context["variables_text"] = ", ".join(task_vars)
                             # 从Operation_Analyzer结果中筛选出相关的操作信息
                             relevant_operations = []
-                            rw_data = plan_result.get("facts", {}).get("Operation_Analyzer", {})
-                            for access in rw_data.get("MAIN_INFO", []) + rw_data.get("ISR_INFO", []):
+                            for access in accesses:
                                 if access.get("variable") in task_vars:
                                     operation_type = "Write" if access.get("operation") == "store" else "Read"
                                     relevant_operations.append(f"Line {access.get('line')}: {operation_type} {access.get('variable')} in {access.get('function')}")
@@ -989,21 +1283,15 @@ async def handle_single_file_mode(args):
                                 context["defects_text"] = "\n".join(defect_lines)
                             else:
                                 context["defects_text"] = "No specific defects highlighted for the assigned variables."
-                        
-                        # 🚀 关键改动：为每个任务创建完全独立的API客户端
-                        print(f"[Debug][消融实验] 🚀 并行任务 {i+1}/{len(expert_tasks)}: {defect_mode} for variables {task_vars}")
-                        print(f"[Debug] ⚡ 创建独立API客户端，确保真正并行执行")
-                        print(f"[Timestamp] 任务 {i+1} 开始时间: {time.strftime('%H:%M:%S.%f')[:-3]}")
-                        
+
                         # 创建独立的API客户端（使用不同的起始密钥避免冲突）
                         from api_client import APIClient
-                        task_api_client = APIClient(thinking_config=get_config("disabled"))
+                        task_api_client = APIClient()
                         
                         # 为每个任务设置不同的起始API密钥，避免冲突
                         task_api_client.current_key_index = i % len(task_api_client.api_keys)
                         
-                        # 配置专门为Expert优化的并发模式  
-                        task_api_client.set_concurrency_profile("expert_optimized")
+
                         
                         if args.force_local_tools:
                             task_api_client.set_force_local_tools(True)
@@ -1012,15 +1300,16 @@ async def handle_single_file_mode(args):
                         from agent.conversation_manager import ConversationManager
                         task_conversation_manager = ConversationManager(task_api_client, expert_model)
                         
-                        # ⚡ 使用超级优化的对话方法
-                        conversation_start_time = time.time()
-                        result = await task_conversation_manager.run_conversation_ultra_fast(defect_mode, context, conversation_start_time)
+                        async with review_slots:
+                            conversation_start_time = time.time()
+                            print(f"[Expert–Judge] {time.strftime('%H:%M:%S')} 开始任务 {i+1}/{len(expert_tasks)} ({defect_mode})")
+                            result = await task_conversation_manager.run_conversation(defect_mode, context, conversation_start_time)
                         
                         task_end_time = time.time()
                         conversation_duration = task_end_time - conversation_start_time
                         total_task_duration = task_end_time - task_real_start_time
                         
-                        print(f"[Timestamp] 任务 {i+1} ✅ 完成时间: {time.strftime('%H:%M:%S.%f')[:-3]}")
+                        print(f"[Timestamp] 任务 {i+1} 返回时间: {time.strftime('%H:%M:%S.%f')[:-3]}")
                         print(f"[Performance] 任务 {i+1} ({defect_mode}) 性能统计:")
                         print(f"  📊 对话耗时: {conversation_duration:.2f}s")
                         print(f"  📊 总任务耗时: {total_task_duration:.2f}s")
@@ -1058,8 +1347,7 @@ async def handle_single_file_mode(args):
                 
                 # 并行执行所有expert任务
                 print(f"[Debug] 开始并行执行 {len(task_coroutines)} 个expert任务")
-                print(f"[Debug] 🚀 真正并行模式：每个任务独立运行，预期总时间约等于最长单任务时间")
-                
+
                 # 添加时间戳验证机制
                 print(f"[Timestamp] 并行启动时间: {time.strftime('%H:%M:%S.%f')[:-3]}")
                 
@@ -1084,10 +1372,6 @@ async def handle_single_file_mode(args):
                     parallel_total_time = time.time() - parallel_start_time
                     print(f"[Timestamp] 并行完成时间: {time.strftime('%H:%M:%S.%f')[:-3]}")
                     
-                    # 统计各任务的实际耗时
-                    successful_tasks = 0
-                    failed_tasks = 0
-                    
                     # 收集所有任务的时间统计
                     task_timings = []
                     all_start_times = []
@@ -1100,6 +1384,10 @@ async def handle_single_file_mode(args):
                             failed_tasks += 1
                         else:
                             task_id, task_result_with_timing = result
+                            if "error" in task_result_with_timing:
+                                expert_results[task_id] = task_result_with_timing
+                                failed_tasks += 1
+                                continue
                             
                             # 提取实际的任务结果和时间信息
                             actual_task_result = task_result_with_timing["result"]
@@ -1107,7 +1395,11 @@ async def handle_single_file_mode(args):
                             task_info = task_result_with_timing["task_info"]
                             
                             expert_results[task_id] = actual_task_result
-                            successful_tasks += 1
+                            _, transcript = actual_task_result
+                            if "[System" in transcript or transcript.startswith("Error:"):
+                                failed_tasks += 1
+                            else:
+                                successful_tasks += 1
                             
                             # 收集时间统计
                             task_timings.append({
@@ -1120,19 +1412,11 @@ async def handle_single_file_mode(args):
                             all_start_times.append(timing_info["real_start_time"])
                             all_end_times.append(timing_info["end_time"])
                     
-                    efficiency_ratio = 0
-                    if len(expert_tasks) > 1:
-                        # 计算并行效率：理想情况下，总时间应该接近最长单任务时间
-                        # 如果任务是串行的，总时间会是所有任务时间的总和
-                        estimated_serial_time = 23.63 + 19.21  # 基于您的需求
-                        efficiency_ratio = estimated_serial_time / parallel_total_time if parallel_total_time > 0 else 0
-                    
-                    print(f"[Success][消融实验] 所有 {len(expert_tasks)} 个expert任务并行执行完成")
+                    print(f"[Expert–Judge] 审查结束，成功 {successful_tasks}，失败 {failed_tasks}")
                     print(f"[Performance] 📊 并行性能分析:")
                     print(f"  ⏱️  总耗时: {parallel_total_time:.2f}s")
                     print(f"  ✅ 成功任务: {successful_tasks}")
                     print(f"  ❌ 失败任务: {failed_tasks}")
-                    print(f"  🔧 API池利用率: {len(expert_tasks)/api_client.max_concurrent_requests*100:.1f}%")
                     
                     # 📊 详细的任务时间统计分析
                     if task_timings:
@@ -1210,6 +1494,12 @@ async def handle_single_file_mode(args):
         final_result = {
             "plan_analysis": plan_result,
             "expert_results": expert_results,
+            "review_summary": {
+                "planned": len(expert_tasks),
+                "succeeded": successful_tasks,
+                "failed": failed_tasks,
+                "uncompleted": len(expert_tasks) - successful_tasks - failed_tasks,
+            },
             "file_metadata": plan_result["file_metadata"]
         }
         
@@ -1254,13 +1544,17 @@ async def handle_single_file_mode(args):
             
             print(f"[Debug] 时间统计信息保存到: {timing_stats_file}")
         
+        if not expert_tasks or successful_tasks != len(expert_tasks):
+            print(f"[Error] Expert–Judge 审查未完整通过，已保留运行报告: {final_response_file}")
+            raise SystemExit(1)
+
         # 输出分析摘要
         print(f"[Success] 单文件完整分析完成，结果保存到: {final_response_file}")
         print(f"  - 原始文件: {args.single_file}")
         print(f"  - 文件大小: {plan_result['file_metadata']['file_size_bytes']} 字节")
         print(f"  - 总行数: {total_lines}")
         print(f"  - 分析行数: {plan_result['file_metadata']['analyzed_lines']}")
-        print(f"  - Expert任务[消融实验]: {len(expert_tasks)} 个")
+        print(f"  - Expert–Judge 任务: {len(expert_tasks)} 个")
         if plan_result['file_metadata']['truncated']:
             print(f"  - 状态: 文件被截取（超过{max_lines}行限制）")
         else:
@@ -1272,6 +1566,7 @@ async def handle_single_file_mode(args):
         print(f"[Error] 单文件模式分析失败: {str(e)}")
         import traceback
         traceback.print_exc()
+        raise SystemExit(1) from e
 
 async def handle_batch_mode(args):
     """处理批量模式分析（原有逻辑）"""
@@ -1285,7 +1580,7 @@ async def handle_batch_mode(args):
     
     # 初始化API客户端（暂时禁用thinking，待API提供商支持后启用）
     print(f"[Debug] 开始初始化API客户端")
-    api_client = APIClient(thinking_config=get_config("disabled"))
+    api_client = APIClient()
     
     # 设置是否强制使用本地工具
     if args.force_local_tools:

@@ -14,16 +14,12 @@ try:
     from agent.agent_base import AgentBase
     from tool.runner import run_tool_mcp
     from utils import load_prompt
-    from preprocessing.core.project_scanner import ProjectScanner
-    from preprocessing.core.code_merger import CodeMerger
 except ImportError:
     # 如果在agent目录内运行
     from agent_base import AgentBase
     sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from tool.runner import run_tool_mcp
     from utils import load_prompt
-    from preprocessing.core.project_scanner import ProjectScanner
-    from preprocessing.core.code_merger import CodeMerger
 
 class PlanAgent(AgentBase):
     """
@@ -116,7 +112,7 @@ class PlanAgent(AgentBase):
         "LOW": []                  # 低优先级：其他模式
     }
 
-    def __init__(self, api_client, model, name: str = "PlanAgent", original_file_name: str = None, project_path: str = None):
+    def __init__(self, api_client, model, name: str = "PlanAgent", original_file_name: str = None, project_path: str = None, max_total_lines: int = 10000, output_dir: str = None):
         
         super().__init__(name)
         self.api_client = api_client
@@ -124,11 +120,16 @@ class PlanAgent(AgentBase):
         self.original_file_name = original_file_name
         self.project_path = project_path
         self.is_project_mode = project_path is not None
+        self.max_total_lines = max_total_lines
+        self.last_merge_result = None
         
         # 创建输出目录
-        if self.original_file_name:
-            base_name = os.path.splitext(os.path.basename(self.original_file_name))[0]
-            self.output_dir = f"./dataset/c-src/response-1/qwen3-235b/"
+        if output_dir:
+            self.output_dir = output_dir
+            os.makedirs(self.output_dir, exist_ok=True)
+        elif self.original_file_name or self.is_project_mode:
+            from config import RESPONSE_PATH
+            self.output_dir = RESPONSE_PATH
             os.makedirs(self.output_dir, exist_ok=True)
         else:
             self.output_dir = "./output"
@@ -137,8 +138,10 @@ class PlanAgent(AgentBase):
         # 初始化项目分析组件
         if self.is_project_mode:
             try:
+                from preprocessing.core.project_scanner import ProjectScanner
+                from preprocessing.core.code_merger import CodeMerger
                 self.project_scanner = ProjectScanner(project_path)
-                self.code_merger = CodeMerger()
+                self.code_merger = CodeMerger(max_total_lines=self.max_total_lines)
                 print(f"[PlanAgent] 项目分析组件初始化成功")
             except Exception as e:
                 print(f"[Warning] 项目分析组件初始化失败: {str(e)}")
@@ -176,6 +179,7 @@ class PlanAgent(AgentBase):
             if code is None:
                 print(f"[PlanAgent] 项目模式：开始合并项目代码，策略: {merge_strategy}")
                 merge_result = self.code_merger.merge_project_code(self.project_path, merge_strategy)
+                self.last_merge_result = merge_result
                 code = merge_result['code']
                 
                 # 记录合并信息
@@ -183,6 +187,15 @@ class PlanAgent(AgentBase):
                 print(f"  - 策略: {merge_result['strategy']}")
                 print(f"  - 总行数: {merge_result['total_lines']}")
                 print(f"  - 包含文件数: {merge_result['files_included']}")
+                
+                # 确保合并代码落盘为 .c 文件供本地 LLVM 工具分析
+                if not self.original_file_name:
+                    project_name = os.path.basename(os.path.normpath(self.project_path)) or "project"
+                    merged_file_path = os.path.join(self.output_dir, f"{project_name}_merged.c")
+                    with open(merged_file_path, "w", encoding="utf-8") as f:
+                        f.write(code)
+                    self.original_file_name = merged_file_path
+                    print(f"[PlanAgent] 合并代码已写入: {merged_file_path}")
                 
                 # 将项目信息添加到消息历史
                 self.add_message("project_analysis", f"项目模式分析: {merge_result['strategy']} 策略, {merge_result['files_included']} 文件, {merge_result['total_lines']} 行")
@@ -218,6 +231,13 @@ class PlanAgent(AgentBase):
         # 使用异步调度器运行工具
         outputs, actual_used_tools = await self._run_tools_with_scheduler(tool_sequence, code)
         
+        if getattr(self.api_client, "force_local_tools", False):
+            for tool in required_tools:
+                if tool not in actual_used_tools or not outputs.get(tool):
+                    raise RuntimeError(f"Required local tool did not run: {tool}")
+                if tool == "Operation_Analyzer" and "ISR_COUNT" not in outputs[tool]:
+                    raise RuntimeError("Missing Operation Analyzer output")
+
         # === 3. 融合工具输出，生成事实 ===
         facts = await self._fuse_tool_outputs(outputs)
         
@@ -510,7 +530,7 @@ class PlanAgent(AgentBase):
             
             # 加载任务规划系统提示词（动态加载）
             if not self.task_planning_prompt:
-                self.task_planning_prompt = load_prompt("prompt/plan/task_planning.md")
+                self.task_planning_prompt = load_prompt("prompt/plan/expert_judge_plan.md")
             task_planning_prompt = self.task_planning_prompt
             
             # 调用LLM进行任务规划
@@ -592,8 +612,8 @@ class PlanAgent(AgentBase):
                         standard_tasks = []
                         for task in tasks:
                             standard_task = {
-                                "sharedVariables": task.get("shared_variables", []),
-                                "accessPattern": task.get("access_pattern", ["Read", "Write", "Read"])
+                                "sharedVariables": task.get("sharedVariables", task.get("shared_variables", [])),
+                                "accessPattern": task.get("accessPattern", task.get("access_pattern", ["Read", "Write", "Read"]))
                             }
                             # 保留额外的LLM规划信息
                             if "priority" in task:
@@ -1075,7 +1095,7 @@ class PlanAgent(AgentBase):
         try:
             # 加载新的任务规划系统提示词
             if not self.task_planning_prompt:
-                self.task_planning_prompt = load_prompt("prompt/plan/task_planning.md")
+                self.task_planning_prompt = load_prompt("prompt/plan/expert_judge_plan.md")
             
             # 构建用户提示词
             user_prompt = self._build_highlight_analysis_prompt(highlight_results)
@@ -1143,10 +1163,15 @@ class PlanAgent(AgentBase):
         # 读取任务规划提示词模板
         try:
             from utils import load_prompt
-            prompt_template = load_prompt("prompt/plan/task_planning.md")
+            prompt_template = load_prompt("prompt/plan/expert_judge_plan.md")
             
             # 将markdown表格插入到模板中
-            prompt = prompt_template.replace("{highlight_results_table}", markdown_table)
+            rows = highlight_results.get("defects", [])
+            prompt = (prompt_template
+                      .replace("{known_patterns}", ", ".join(self.known_patterns))
+                      .replace("{defect_var_count}", str(len({d["sharedVariable"] for d in rows})))
+                      .replace("{defect_count}", str(len(rows))))
+            prompt += "\n\nHighlight results:\n" + markdown_table
             
             # 调试：打印最终prompt的前500字符
             print(f"[DEBUG] 最终prompt前500字符:\n{prompt[:500]}...")
@@ -1470,6 +1495,8 @@ class PlanAgent(AgentBase):
             # 运行工具
             result = await self.run_tool(tool_name, self.original_file_name)
             
+            if getattr(self.api_client, "force_local_tools", False) and "simulated" in str(result.get("message", "")).lower():
+                return {"status": "error", "message": "Local analyzer returned simulated output"}
             if result.get("status") == "success":
                 # 处理不同工具的结果结构
                 if tool_name == "Defect_Highlight":
